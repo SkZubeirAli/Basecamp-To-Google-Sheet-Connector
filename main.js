@@ -1,11 +1,12 @@
 /*******************************************************************
  * BASECAMP → GOOGLE SHEETS SYNC
  *
- * Paste this entire file into Extensions → Apps Script (Code.gs) of
- * this spreadsheet:
- * https://docs.google.com/spreadsheets/d/1fswZencFkJoVOluYvPK4BQmNDX1O_YBRQEy0_CYV49s
+ * Google Apps Script, bound to a Google Sheet (Extensions → Apps Script).
+ * Pulls your Basecamp 3/4 to-dos (assigned to you, or where you are
+ * @mentioned) into the sheet via the official Basecamp API + OAuth 2.0,
+ * colour-codes them by due date, and keeps them in sync automatically.
  *
- * See the accompanying setup guide for step-by-step instructions.
+ * Setup, configuration and troubleshooting: see README.md
  *******************************************************************/
 
 // ============================================================
@@ -13,6 +14,10 @@
 // ============================================================
 const SHEET_NAME_DEFAULT = null;          // null = use the first sheet (gid=0)
 const SYNC_LOG_SHEET_NAME = 'Sync Log';
+const MENTION_FIRST_RUN_DAYS = 2;            // used when there is no (valid) checkpoint
+const MENTION_OVERLAP_MS = 10 * 60 * 1000;   // each scan re-checks the last 10 minutes
+const SYNC_LOG_COLUMNS = 6;       // Timestamp, Action, Task ID, Project, Result, Error Message
+const SYNC_LOG_MAX_ROWS = 5000;   // keep only the newest rows so the log can never fill the workbook
 const TIMEZONE = 'Asia/Kolkata';          // India (Mumbai) — used for all dates, due-date calculations, and the Activity Time column
 const BASECAMP_USER_AGENT = 'GoogleSheetsBasecampSync (set-your-email@example.com)';
 
@@ -38,7 +43,7 @@ const COL = {
 // Use this — NOT any single column constant — whenever reading a whole row.
 const COL_COUNT = Math.max.apply(null, Object.keys(COL).map(function (k) { return COL[k]; }));
 const HEADER_ROW = 1;
-const MY_STATUS_VALUES = ['Done', 'Pending', 'Working', 'DONE By Assigner'];
+const MY_STATUS_VALUES = ['Done', 'Pending', 'Working', 'Replied', 'DONE By Assigner'];
 const AUTO_STATUS_LABEL = 'DONE By Assigner'; // written automatically when Basecamp itself marks the task complete
 
 // Colours
@@ -51,7 +56,8 @@ const COLOR = {
   OVERDUE: '#990000',        // overdue
   COMPLETED: '#96fe0e',      // manual "Done" — bright green
   COMPLETED_BY_ASSIGNER: '#274E13', // Basecamp itself marked it complete — forest/dark green
-  WORKING: '#e3ea1d'         // manual "Working" status
+  WORKING: '#e3ea1d',        // manual "Working" status
+  REPLIED: '#1155CC'         // manual "Replied" status — dark cornflower blue 2 (white text)
 };
 const FONT = {
   DEFAULT: '#000000',
@@ -76,7 +82,7 @@ function onOpen() {
     .createMenu('Basecamp Sync')
     .addItem('Sync Now', 'syncNow')
     .addItem('Refresh Colours', 'refreshColoursOnly')
-    .addItem('Jump to Latest Activity', 'jumpToLatestActivity_')
+    .addItem('Jump to Latest Activity', 'jumpToLatestActivity')
     .addSeparator()
     .addItem('Setup Basecamp (Step 1: Authorize)', 'setupBasecamp')
     .addItem('Find My Basecamp User ID', 'findMyBasecampUserId')
@@ -85,6 +91,9 @@ function onOpen() {
     .addItem('One-Time: Insert Activity Time Column', 'migrateAddActivityTimeColumn')
     .addItem('Fix Task Link Columns (D = URL, O = Open Task)', 'fixTaskLinkColumns')
     .addItem('Show Configuration Status', 'showConfigStatus')
+    .addItem('Diagnose Mention Scan', 'diagnoseMentionScan')
+    .addItem('Re-scan Mentions Since a Date...', 'rescanMentionsSince')
+    .addItem('Clean Up Sync Log (delete and recreate)', 'resetSyncLog')
     .addSeparator()
     .addItem('Create Hourly Auto-Sync Trigger', 'createAutoSyncTrigger')
     .addItem('Create 5-Minute Auto-Sync Trigger', 'create5MinuteAutoSyncTrigger')
@@ -118,6 +127,12 @@ function parseActivityTimeText_(text) {
   }
   const d = new Date(Number(yyyy), Number(mm) - 1, Number(dd), hh, Number(min));
   return isNaN(d.getTime()) ? null : d.getTime();
+}
+
+// Public wrapper so the custom menu can call it (Apps Script menus cannot call
+// functions whose names end with an underscore).
+function jumpToLatestActivity() {
+  jumpToLatestActivity_();
 }
 
 // Finds the row with the latest Activity Time (column I) and selects the full
@@ -179,7 +194,8 @@ function getConfig_() {
     mySgid: p.MY_ATTACHABLE_SGID || '',
     watchedTlIds: (p.WATCHED_TL_PERSON_IDS || '').split(',').map(s => s.trim()).filter(Boolean),
     mentionScanBudgetMs: Number(p.MENTION_SCAN_TIME_BUDGET_SECONDS || 240) * 1000,
-    reconcileBudgetMs: Number(p.RECONCILE_TIME_BUDGET_SECONDS || 90) * 1000
+    reconcileBudgetMs: Number(p.RECONCILE_TIME_BUDGET_SECONDS || 90) * 1000,
+    reconcileMaxRows: Number(p.RECONCILE_MAX_ROWS || 25)
   };
 }
 
@@ -283,7 +299,7 @@ function normalizeTaskLinkColumns_(sheet) {
   for (let i = 0; i < n; i++) {
     const keepD = dForm[i][0] || dVals[i][0];
     const keepO = oForm[i][0] || oVals[i][0];
-    if (!ids[i][0]) { newD.push([keepD]); newO.push([keepO]); continue; }
+    if (!isTodoId_(ids[i][0])) { newD.push([keepD]); newO.push([keepO]); continue; }
 
     const urlD = extractUrlFromCell_(dVals[i][0], dForm[i][0]);
     const urlO = extractUrlFromCell_(oVals[i][0], oForm[i][0]);
@@ -305,6 +321,29 @@ function normalizeTaskLinkColumns_(sheet) {
   return changed;
 }
 
+// One line for Show Configuration Status: when the mention scan last finished.
+// If this is old, the scan is not completing (too slow, or rows keep failing),
+// so new @mentions are picked up late or not at all.
+function lastScanStatsLine_() {
+  const raw = getProps_().getProperty('MENTION_SCAN_LAST_STATS');
+  if (!raw) return 'Last mention scan: none recorded yet';
+  try {
+    const st = JSON.parse(raw);
+    return 'Last mention scan (' + Utilities.formatDate(new Date(st.at), TIMEZONE, 'dd/MM/yyyy HH:mm') + '): ' + mentionStatsText_(st);
+  } catch (e) {
+    return 'Last mention scan: unreadable';
+  }
+}
+
+function mentionCheckpointLine_() {
+  const cp = getProps_().getProperty('MENTION_SCAN_LAST_UPDATED_AT');
+  if (!cp) return 'Mention scan last completed: not yet';
+  const t = new Date(cp);
+  const ageMin = Math.round((Date.now() - t.getTime()) / 60000);
+  return 'Mention scan last completed: ' + Utilities.formatDate(t, TIMEZONE, 'dd/MM/yyyy HH:mm') + ' (' + ageMin + ' min ago)' +
+    (ageMin > 30 ? '  WARNING: older than 30 min, the scan is not finishing. Look for "Time budget reached" or "HELD" in the Sync Log.' : '');
+}
+
 function showConfigStatus() {
   const c = getConfig_();
   const mask = v => v ? ('set (' + String(v).slice(0, 4) + '…)') : 'NOT SET';
@@ -317,6 +356,8 @@ function showConfigStatus() {
     'MY_BASECAMP_PERSON_ID: ' + (c.myPersonId || 'NOT SET'),
     'MY_ATTACHABLE_SGID: ' + (c.mySgid ? 'set' : 'NOT SET (re-run Find My Basecamp User ID — mention detection needs this)'),
     'SHEET_NAME override: ' + (c.sheetName || '(using first sheet)'),
+    mentionCheckpointLine_(),
+    lastScanStatsLine_(),
     '',
     'BASECAMP_REDIRECT_URI (pinned): ' + (c.redirectUri || 'NOT SET — falling back to getUrl(), see below'),
     'ScriptApp.getService().getUrl() right now: ' + (ScriptApp.getService().getUrl() || '(null — not deployed as Web App)'),
@@ -566,7 +607,7 @@ function findMyBasecampUserId() {
 function findPersonIdByName() {
   const ui = SpreadsheetApp.getUi();
   const resp = ui.prompt('Find a Person\'s Basecamp ID',
-    'Enter (part of) their name, e.g. Tushar:', ui.ButtonSet.OK_CANCEL);
+    'Enter (part of) their name, e.g. Jane:', ui.ButtonSet.OK_CANCEL);
   if (resp.getSelectedButton() !== ui.Button.OK) return;
   const query = resp.getResponseText().trim().toLowerCase();
   if (!query) return;
@@ -638,8 +679,99 @@ function getOrCreateSyncLogSheet_() {
     sh = ss.insertSheet(SYNC_LOG_SHEET_NAME);
     sh.appendRow(['Timestamp', 'Action', 'Basecamp Task ID', 'Project', 'Result', 'Error Message']);
     sh.setFrozenRows(1);
+    // A new sheet starts with 26 columns; the log only needs 6. Every unused
+    // column multiplies by the number of rows and eats the workbook's cell limit.
+    const extra = sh.getMaxColumns() - SYNC_LOG_COLUMNS;
+    if (extra > 0) sh.deleteColumns(SYNC_LOG_COLUMNS + 1, extra);
   }
   return sh;
+}
+
+// Keeps the Sync Log small. Google Sheets allows only a fixed number of cells
+// per workbook (20 million); a log with 26 columns and ~770,000 rows reaches
+// that limit, after which EVERY write that needs a new row fails, including the
+// task rows. This runs at the start of every sync:
+//   1. drops unused columns (this alone frees most of the space),
+//   2. keeps only the newest SYNC_LOG_MAX_ROWS rows,
+//   3. removes empty trailing rows.
+function trimSyncLog_() {
+  const sh = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SYNC_LOG_SHEET_NAME);
+  if (!sh) return;
+  const maxCols = sh.getMaxColumns();
+  if (maxCols > SYNC_LOG_COLUMNS) sh.deleteColumns(SYNC_LOG_COLUMNS + 1, maxCols - SYNC_LOG_COLUMNS);
+
+  const lastRow = sh.getLastRow();
+  if (lastRow > SYNC_LOG_MAX_ROWS + 500) {
+    sh.deleteRows(2, lastRow - SYNC_LOG_MAX_ROWS - 1); // keeps the header + newest SYNC_LOG_MAX_ROWS rows
+  }
+  const keepUntil = sh.getLastRow() + 100;
+  if (sh.getMaxRows() > keepUntil) sh.deleteRows(keepUntil + 1, sh.getMaxRows() - keepUntil);
+}
+
+// Menu: delete the whole Sync Log sheet and start a fresh small one.
+// Your task rows are not touched.
+function resetSyncLog() {
+  const ui = SpreadsheetApp.getUi();
+  const answer = ui.alert('Clean up Sync Log',
+    'This deletes the whole "Sync Log" sheet and creates a fresh, small one. Your task rows are not touched. Continue?',
+    ui.ButtonSet.YES_NO);
+  if (answer !== ui.Button.YES) return;
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const old = ss.getSheetByName(SYNC_LOG_SHEET_NAME);
+  if (old) ss.deleteSheet(old);
+  getOrCreateSyncLogSheet_();
+  ui.alert('Sync Log reset', 'A fresh Sync Log was created.', ui.ButtonSet.OK);
+}
+
+// Menu: make the next sync look for @mentions from a given date onward. Use it
+// after an outage, because mentions that arrived while rows could not be written
+// would otherwise never be looked at again.
+function rescanMentionsSince() {
+  const ui = SpreadsheetApp.getUi();
+  const resp = ui.prompt('Re-scan mentions since',
+    'Start date as dd/MM/yyyy (for example 15/12/2026). Tasks that are missing are added, tasks whose newest mention is newer than the row are moved to the bottom, and rows that already show that mention are left alone. The result is shown after the next sync.',
+    ui.ButtonSet.OK_CANCEL);
+  if (resp.getSelectedButton() !== ui.Button.OK) return;
+  const text = resp.getResponseText().trim();
+  let d;
+  try {
+    d = Utilities.parseDate(text, TIMEZONE, 'dd/MM/yyyy');
+  } catch (e) {
+    ui.alert('Invalid date', 'Please use dd/MM/yyyy, for example 07/12/2026.', ui.ButtonSet.OK);
+    return;
+  }
+  getProps_().setProperty('MENTION_SCAN_LAST_UPDATED_AT', d.toISOString());
+  ui.alert('Done', 'The next sync will re-scan mentions since ' + text + '. Run "Sync Now" to do it right away.', ui.ButtonSet.OK);
+}
+
+// The spreadsheet's own time zone (File > Settings). Date cells are defined in
+// THIS zone, so it is the right one for turning a date cell back into text.
+function sheetTz_() {
+  try {
+    return SpreadsheetApp.getActiveSpreadsheet().getSpreadsheetTimeZone() || TIMEZONE;
+  } catch (e) {
+    return TIMEZONE;
+  }
+}
+
+// A due-date cell comes back from getValues() as a Date object (Sheets converts
+// the "dd/MM/yyyy" text we write), so comparing it with a string is always
+// "different". Turn it back into dd/MM/yyyy before comparing.
+function cellDateToAU_(v) {
+  if (v instanceof Date && !isNaN(v.getTime())) return Utilities.formatDate(v, sheetTz_(), 'dd/MM/yyyy');
+  return String(v === null || v === undefined ? '' : v).trim();
+}
+
+// True when a mention is LATER than the Activity Time the row already shows.
+// This makes mention handling idempotent: seeing the same mention again (after
+// a re-scan, or a retry) does not move the row again or clear your status.
+// Both times are compared as wall-clock text in the same format, to the minute.
+function isMentionNewerThanRow_(sheet, row, mentionAtIso) {
+  if (!mentionAtIso) return true;
+  const mentionMs = parseActivityTimeText_(formatDateTimeAU_(mentionAtIso));
+  const rowMs = parseActivityTimeText_(sheet.getRange(row, COL.ACTIVITY_TIME).getDisplayValue());
+  if (mentionMs === null || rowMs === null) return true;
+  return mentionMs > rowMs;
 }
 
 function logSync_(action, taskId, project, result, errorMessage) {
@@ -651,8 +783,17 @@ function logSync_(action, taskId, project, result, errorMessage) {
   }
 }
 
+// A real Basecamp to-do ID is a long whole number (9+ digits). Anything else that
+// sits in the "Basecamp Todo ID" column (a date, a project ID, text left over
+// from an old manual row) is NOT one. Treating such cells as IDs made the script
+// ask Basecamp about "todos/Tue Sep 29 2026..." hundreds of times per run.
+function isTodoId_(v) {
+  if (v === null || v === undefined || v === '' || v instanceof Date) return false;
+  return /^\d{9,}$/.test(String(v).trim());
+}
+
 // Builds a map of Basecamp Todo ID -> spreadsheet row number, for
-// dedupe/update matching. Rows without a Todo ID in column H are
+// dedupe/update matching. Rows without a Todo ID in column J are
 // treated as manual/unrelated rows and are never touched.
 function buildExistingRowIndex_(sheet) {
   const lastRow = sheet.getLastRow();
@@ -661,7 +802,7 @@ function buildExistingRowIndex_(sheet) {
   const ids = sheet.getRange(HEADER_ROW + 1, COL.BASECAMP_TODO_ID, lastRow - HEADER_ROW, 1).getValues();
   for (let i = 0; i < ids.length; i++) {
     const id = ids[i][0];
-    if (id) index[String(id)] = HEADER_ROW + 1 + i;
+    if (isTodoId_(id)) index[String(id).trim()] = HEADER_ROW + 1 + i;
   }
   return index;
 }
@@ -783,6 +924,7 @@ function computeStatusLabel_(isCompleted, dueDateStr) {
 //   2. My Status = Done (set by you) -> light green, regardless of due date.
 //   3. My Status = Working -> yellow background; if the due date has passed
 //      while still "Working", the TEXT turns red (background stays yellow).
+//      My Status = Replied -> dark cornflower blue (#1155CC) with white text.
 //   4. Otherwise -> the normal due-date colour ladder; if that row is
 //      overdue or due today, the TEXT turns white for readability against
 //      the dark red background.
@@ -800,6 +942,11 @@ function computeRowVisuals_(myStatus, isCompletedApi, dueDateStr) {
   if (status === 'working') {
     return { background: COLOR.WORKING, font: isOverdueOrDueToday ? FONT.RED : FONT.DEFAULT };
   }
+  if (status === 'replied') {
+    // You answered the assigner in Basecamp: dark blue row, white text,
+    // whatever the due date is (columns A:G only, like every other status).
+    return { background: COLOR.REPLIED, font: FONT.WHITE };
+  }
   const background = computeRowColor_(false, dueDateStr);
   const font = isOverdueOrDueToday ? FONT.WHITE : FONT.DEFAULT;
   return { background, font };
@@ -810,6 +957,7 @@ function computeRowVisuals_(myStatus, isCompletedApi, dueDateStr) {
 // ============================================================
 function syncNow() {
   const ui = getUiOrNull_();
+  const startedMs = Date.now();
   const lock = LockService.getScriptLock();
   const gotLock = lock.tryLock(5000);
   if (!gotLock) {
@@ -818,6 +966,11 @@ function syncNow() {
   }
 
   try {
+    try {
+      trimSyncLog_(); // keep the log small (also unblocks a workbook stuck at the cell limit)
+    } catch (err) {
+      // never block a sync because of log housekeeping
+    }
     const c = getConfig_();
     if (!c.myPersonId) {
       safeAlert_(ui, 'Missing MY_BASECAMP_PERSON_ID', 'Run "Find My Basecamp User ID" first.');
@@ -845,6 +998,7 @@ function syncNow() {
     }
 
     let created = 0, updated = 0, failed = 0;
+    c.mentionOutcome = { created: 0, moved: 0, alreadyCurrent: 0 };
 
     assignments.forEach(item => {
       try {
@@ -856,7 +1010,19 @@ function syncNow() {
       }
     });
 
-    logSync_('SYNC', '', '', 'OK', 'Processed ' + assignments.length + ' assignment(s), ' + failed + ' failure(s).');
+    logSync_('SYNC', '', '', 'OK', 'Processed ' + assignments.length + ' assignment(s), ' + failed + ' failure(s), ' +
+      Math.round((Date.now() - startedMs) / 1000) + 's so far (a run must stay under 360s). Mention scan: ' +
+      mentionStatsText_(c.mentionStats) + '. Mention rows: ' + mentionOutcomeText_(c.mentionOutcome));
+
+    if (c.mentionStats) {
+      getProps_().setProperty('MENTION_SCAN_LAST_STATS', JSON.stringify(Object.assign({ at: new Date().toISOString() }, c.mentionStats)));
+    }
+    // Move the mention checkpoint forward only if every row was written.
+    if (failed === 0) {
+      if (c.pendingMentionCheckpoint) getProps_().setProperty('MENTION_SCAN_LAST_UPDATED_AT', c.pendingMentionCheckpoint);
+    } else {
+      logSync_('MENTION_SCAN', '', '', 'HELD', failed + ' row(s) failed, so the mention checkpoint was not moved; the next sync retries.');
+    }
 
     // Rows that came in via a COMMENT mention (not a direct assignment, and
     // not a description mention) have no way to be re-checked unless a NEW
@@ -867,9 +1033,16 @@ function syncNow() {
     // oldest-checked first, under its own time budget.
     try {
       const processedTodoIds = new Set(assignments.map(item => String(item.id)));
-      reconcileStaleRows_(sheet, processedTodoIds, c.reconcileBudgetMs);
+      reconcileStaleRows_(sheet, processedTodoIds, c.reconcileBudgetMs, c.reconcileMaxRows);
     } catch (err) {
       logSync_('RECONCILE', '', '', 'FAILED', err.message);
+    }
+
+    // Tasks completed in Basecamp during this run move to the bottom.
+    try {
+      moveNewlyCompletedRowsToBottom_(sheet);
+    } catch (err) {
+      logSync_('COMPLETED_MOVE', '', '', 'FAILED', err.message);
     }
 
     // Recompute colour/status for EVERY row from its stored Due Date, not
@@ -879,7 +1052,8 @@ function syncNow() {
     // forever, even after its due date passes.
     refreshColoursOnly();
 
-    safeAlert_(ui, 'Sync complete', 'Processed ' + assignments.length + ' Basecamp assignment(s).\nFailures: ' + failed +
+    safeAlert_(ui, 'Sync complete', 'Processed ' + assignments.length + ' Basecamp assignment(s).\nMentions: ' +
+      mentionOutcomeText_(c.mentionOutcome) + '\nFailures: ' + failed +
       '\n\nSee the "Sync Log" sheet for details.');
   } finally {
     lock.releaseLock();
@@ -900,7 +1074,7 @@ function getUiOrNull_() {
 function safeAlert_(ui, title, message) {
   if (ui) {
     ui.alert(title, message, ui.ButtonSet.OK);
-  } else {
+  } else if (title !== 'Sync complete') { // the routine "complete" message is not worth a log row every 5 minutes
     logSync_('ALERT', '', '', title, message);
   }
 }
@@ -955,7 +1129,7 @@ function fetchMyAssignments_() {
 // 8b. ACCOUNT-WIDE MENTION SCAN
 // ============================================================
 // Catches tasks where ANYONE @mentions you on ANY to-do, regardless of who
-// it's assigned to (Tushar, Moses, Rohit, Aaron, etc.) — not just a fixed
+// it's assigned to (a team lead, a client contact, anyone) — not just a fixed
 // "TL" list. Uses Basecamp's cross-project /projects/recordings.json feed
 // (documented in bc3-api's recordings.md), sorted newest-first, so each run
 // only has to look at what changed since the last successful scan — this is
@@ -972,17 +1146,118 @@ function fetchMyAssignments_() {
 // Both are matched by your attachable_sgid (MY_ATTACHABLE_SGID) — the same
 // ID Basecamp embeds in a real @mention, so this cannot false-positive on
 // someone merely typing your name.
+// A mention chip in Basecamp rich text looks like <bc-attachment sgid="...">. The sgid is
+// a SIGNED id; the part that never changes is the person it points to
+// ("gid://bc3/Person/<id>") hidden inside the base64 text. Comparing the whole
+// string with the one saved at setup breaks as soon as Basecamp issues the same
+// person's sgid in a different form (different signature/expiry), and then every
+// new @mention is silently ignored. So the person ID is decoded and compared too.
+const _sgidPersonCache = {};
+function personIdFromSgid_(sgid) {
+  const key = String(sgid || '');
+  if (Object.prototype.hasOwnProperty.call(_sgidPersonCache, key)) return _sgidPersonCache[key];
+  let result = null;
+  let text = key.split('--')[0];
+  for (let layer = 0; layer < 3 && text; layer++) {
+    let decoded = '';
+    try {
+      decoded = Utilities.newBlob(Utilities.base64Decode(text)).getDataAsString();
+    } catch (e) {
+      try {
+        decoded = Utilities.newBlob(Utilities.base64DecodeWebSafe(text)).getDataAsString();
+      } catch (e2) {
+        break;
+      }
+    }
+    const m = decoded.match(/Person\/(\d+)/);
+    if (m) { result = m[1]; break; }
+    const env = decoded.match(/"message"\s*:\s*"([^"]+)"/); // {"_rails":{"message":"<base64>",...}}
+    if (env) { text = env[1]; continue; }
+    const t = decoded.trim();
+    if (/^[A-Za-z0-9+\/=_-]{16,}$/.test(t)) { text = t; continue; }
+    break;
+  }
+  _sgidPersonCache[key] = result;
+  return result;
+}
+
+// Looks at the rich-text HTML of a comment or description and reports how many
+// mention chips it has and whether one of them is you (by exact text or by person ID).
+function analyzeMentionMarkup_(html, config) {
+  const out = { chips: 0, decoded: 0, byText: false, byPerson: false };
+  if (typeof html !== 'string' || !html) return out;
+  if (config.mySgid && html.indexOf(config.mySgid) !== -1) out.byText = true;
+  const me = config.myPersonId ? String(config.myPersonId).trim() : '';
+  const re = /sgid=["']([^"']+)["']/g;
+  let m;
+  while ((m = re.exec(html)) !== null) {
+    out.chips++;
+    const pid = personIdFromSgid_(m[1]);
+    if (pid) {
+      out.decoded++;
+      if (me && pid === me) out.byPerson = true;
+    }
+  }
+  return out;
+}
+
+function markupSnippet_(html) {
+  const i = Math.max(0, html.search(/sgid|mention|bc-attachment/i));
+  return html.substring(Math.max(0, i - 80), i + 300).replace(/\s+/g, ' ');
+}
+
+function getMentionCheckpoint_() {
+  const raw = getProps_().getProperty('MENTION_SCAN_LAST_UPDATED_AT');
+  const t = raw ? new Date(raw).getTime() : NaN;
+  if (isNaN(t)) return { iso: isoDaysAgo_(MENTION_FIRST_RUN_DAYS), reason: raw ? 'unreadable' : 'not set' };
+  if (t > Date.now() + 5 * 60 * 1000) return { iso: isoDaysAgo_(MENTION_FIRST_RUN_DAYS), reason: 'in the future' };
+  return { iso: raw, reason: '' };
+}
+
+// Short text for the Sync Log / status screen.
+function mentionOutcomeText_(o) {
+  if (!o) return 'n/a';
+  return o.created + ' new row(s), ' + o.moved + ' moved to the bottom, ' + o.alreadyCurrent + ' already up to date';
+}
+
+function mentionStatsText_(st) {
+  if (!st) return 'no scan yet';
+  return 'pages ' + st.pages + ', comments ' + st.comments + ' (mentioning you on to-dos: ' + st.commentMentions +
+    (st.mentionsOnNonTodos ? ', on messages/other: ' + st.mentionsOnNonTodos : '') + '), to-dos ' + st.todos +
+    ' (description mentions: ' + st.descriptionMentions + '), errors ' + st.errors +
+    (st.commentsWithoutContent ? ', comments without content: ' + st.commentsWithoutContent : '') +
+    ', chips ' + (st.commentChips || 0) + ' (readable ' + (st.commentChipsDecoded || 0) + '), matched by text ' + (st.matchedByText || 0) +
+    ' / by person ID ' + (st.matchedByPerson || 0) +
+    ', finished: ' + (st.completed ? 'yes' : 'NO') + (st.note ? ', note: ' + st.note : '');
+}
+
 function fetchMentionsAccountWide_(config) {
-  if (!config.mySgid) {
-    logSync_('MENTION_SCAN', '', '', 'WARN', 'MY_ATTACHABLE_SGID not set — run "Find My Basecamp User ID" again.');
+  const stats = {
+    pages: 0, comments: 0, commentMentions: 0, mentionsOnNonTodos: 0, commentsWithoutContent: 0,
+    commentChips: 0, commentChipsDecoded: 0, matchedByText: 0, matchedByPerson: 0, sample: '',
+    todos: 0, descriptionMentions: 0, errors: 0, completed: false, note: '', checkpoint: ''
+  };
+  config.mentionStats = stats;
+
+  if (!config.mySgid && !config.myPersonId) {
+    stats.errors++;
+    stats.note = 'MY_ATTACHABLE_SGID and MY_BASECAMP_PERSON_ID not set';
+    logSync_('MENTION_SCAN', '', '', 'FAILED', 'Your Basecamp IDs are not set — run "Find My Basecamp User ID" again.');
     return [];
   }
 
   const startTime = Date.now();
   const timedOut = () => (Date.now() - startTime) > config.mentionScanBudgetMs;
-  const checkpointKey = 'MENTION_SCAN_LAST_UPDATED_AT';
-  const checkpoint = getProps_().getProperty(checkpointKey) || isoDaysAgo_(30); // first run: look back 30 days
-  const scanStartedAt = new Date().toISOString();
+  const cp = config.checkpointOverrideIso
+    ? { iso: config.checkpointOverrideIso, reason: '' }
+    : getMentionCheckpoint_();
+  const checkpoint = cp.iso;
+  stats.checkpoint = checkpoint;
+  if (cp.reason) {
+    stats.note = 'checkpoint was ' + cp.reason + ', restarted from the last ' + MENTION_FIRST_RUN_DAYS + ' days';
+    logSync_('MENTION_SCAN', '', '', 'WARN', stats.note);
+  }
+  const token = getValidAccessToken_();
 
   const results = [];
   const seenTodoIds = {};
@@ -990,47 +1265,78 @@ function fetchMentionsAccountWide_(config) {
 
   // --- Feed 1: comments, newest first ---
   completedFully = scanRecordingFeed_('Comment', checkpoint, timedOut, (comment) => {
-    if (!comment.content || comment.content.indexOf(config.mySgid) === -1) return;
-    if (!comment.parent || comment.parent.type !== 'Todo') return; // only care about to-dos
+    stats.comments++;
+    let content = comment.content;
+    if (typeof content !== 'string') {
+      // the list item carried no body: ask for the comment itself (capped)
+      stats.commentsWithoutContent++;
+      if (!comment.url || stats.commentsWithoutContent > 200) return;
+      try {
+        content = bcFetchWithRetry_(comment.url, token).json.content;
+      } catch (e) {
+        stats.errors++;
+        return;
+      }
+    }
+    if (typeof content !== 'string') return;
+    const found = analyzeMentionMarkup_(content, config);
+    stats.commentChips += found.chips;
+    stats.commentChipsDecoded += found.decoded;
+    if (!(found.byText || found.byPerson)) {
+      // remember the newest comment that has mention-like markup but is not you (shown by "Diagnose Mention Scan")
+      if (!stats.sample && /sgid|mention|bc-attachment/i.test(content)) stats.sample = markupSnippet_(content);
+      return;
+    }
+    if (found.byText) stats.matchedByText++; else stats.matchedByPerson++;
+    if (!comment.parent || comment.parent.type !== 'Todo') { stats.mentionsOnNonTodos++; return; }
+    stats.commentMentions++;
     if (seenTodoIds[comment.parent.id]) return;
 
     const todoDetail = fetchTodoDetail_(null, comment.parent.id);
     if (!todoDetail) return;
     seenTodoIds[comment.parent.id] = true;
     results.push(buildMentionItem_(todoDetail, comment.app_url, comment.created_at || comment.updated_at));
-  }) && completedFully;
+  }, stats) && completedFully;
 
-  // --- Feed 2: to-dos themselves, newest first (mention in description) ---
-  // IMPORTANT: don't trust the raw item from the recordings list for fields
-  // like `completed`/`due_on` — always fetch the dedicated to-do detail
-  // (same as Feed 1 does for comments) so completion state is authoritative.
-  // Using the list item directly was the cause of rows moving to a new
-  // position on a fresh mention but keeping the old (e.g. overdue/red)
-  // colour instead of turning green when the task was actually completed.
+  // --- Feed 2: to-dos themselves, newest first (mention in the description) ---
+  // Always use the full to-do detail for completion/due date (the list item is not
+  // authoritative), but skip cheaply when the list item's description has no mention.
   completedFully = scanRecordingFeed_('Todo', checkpoint, timedOut, (todo) => {
+    stats.todos++;
     if (seenTodoIds[todo.id]) return; // already caught via a comment above
+    if (typeof todo.description === 'string') {
+      const quick = analyzeMentionMarkup_(todo.description, config);
+      if (!(quick.byText || quick.byPerson)) return;
+    }
     const todoDetail = fetchTodoDetail_(null, todo.id);
     if (!todoDetail) return;
-    if (!todoDetail.description || todoDetail.description.indexOf(config.mySgid) === -1) return;
+    const full = analyzeMentionMarkup_(todoDetail.description, config);
+    if (!(full.byText || full.byPerson)) return;
+    stats.descriptionMentions++;
     seenTodoIds[todo.id] = true;
     results.push(buildMentionItem_(todoDetail, todoDetail.app_url, todoDetail.updated_at));
-  }) && completedFully;
+  }, stats) && completedFully;
 
+  stats.completed = completedFully;
   if (completedFully) {
-    getProps_().setProperty(checkpointKey, scanStartedAt);
+    // NOT saved yet: syncNow() saves it only after the rows were written. It is
+    // set 10 minutes back so a mention that arrives while a scan is running is
+    // never skipped (seeing a mention twice is harmless).
+    if (!config.checkpointOverrideIso) {
+      config.pendingMentionCheckpoint = new Date(startTime - MENTION_OVERLAP_MS).toISOString();
+    }
   } else {
-    logSync_('MENTION_SCAN', '', '', 'WARN', 'Time budget reached — checkpoint not advanced, next sync will pick up where this left off.');
+    logSync_('MENTION_SCAN', '', '', 'HELD', 'Scan did not finish (time budget or feed error), so the checkpoint was not moved: ' + mentionStatsText_(stats));
   }
-
   return results;
 }
 
 // Pages through /projects/recordings.json?type=X&sort=updated_at&direction=desc,
-// calling onItem(item) for each, and stops as soon as it reaches an item
-// older than the checkpoint (everything after that was already scanned).
-// Returns true if it finished cleanly (reached the checkpoint or ran out of
-// pages) or false if it had to bail out early due to the time budget.
-function scanRecordingFeed_(type, checkpointIso, timedOut, onItem) {
+// calling onItem(item) for each, and stops as soon as it reaches an item older
+// than the checkpoint. Returns true only if it finished cleanly (reached the
+// checkpoint or ran out of pages). On a time-out OR a feed error it returns
+// false, so the checkpoint is NOT moved and nothing is silently skipped.
+function scanRecordingFeed_(type, checkpointIso, timedOut, onItem, stats) {
   const checkpointTime = new Date(checkpointIso).getTime();
   let url = '/projects/recordings.json?type=' + type + '&sort=updated_at&direction=desc';
   const c = getConfig_();
@@ -1038,21 +1344,25 @@ function scanRecordingFeed_(type, checkpointIso, timedOut, onItem) {
   let guard = 0;
 
   while (url && guard < 300) {
-    if (timedOut()) return false;
+    if (timedOut()) { stats.note = (stats.note ? stats.note + '; ' : '') + type + ' feed: time budget reached'; return false; }
     guard++;
     const fullUrl = url.indexOf('http') === 0 ? url : 'https://3.basecampapi.com/' + c.accountId + url;
     let json, headers;
     try {
       ({ json, headers } = bcFetchWithRetry_(fullUrl, token));
     } catch (e) {
-      logSync_('MENTION_SCAN', '', '', 'WARN', type + ' feed: ' + e.message);
-      return true; // don't block the checkpoint on a transient page failure
+      stats.errors++;
+      stats.note = (stats.note ? stats.note + '; ' : '') + type + ' feed error: ' + String(e.message).substring(0, 160);
+      logSync_('MENTION_SCAN', '', '', 'FAILED', type + ' feed: ' + e.message);
+      return false;
     }
+    stats.pages++;
     for (const item of json) {
       if (new Date(item.updated_at).getTime() <= checkpointTime) {
         return true; // reached already-scanned territory
       }
       try { onItem(item); } catch (e) {
+        stats.errors++;
         logSync_('MENTION_SCAN_ITEM', item.id, '', 'WARN', e.message);
       }
     }
@@ -1067,6 +1377,41 @@ function scanRecordingFeed_(type, checkpointIso, timedOut, onItem) {
     }
   }
   return true; // ran out of pages, nothing older to check
+}
+
+// Menu: shows exactly what the mention scan sees, without changing the sheet.
+function diagnoseMentionScan() {
+  const ui = SpreadsheetApp.getUi();
+  const resp = ui.prompt('Diagnose mention scan',
+    'Look back how many hours? (default 24). Nothing in the sheet is changed.', ui.ButtonSet.OK_CANCEL);
+  if (resp.getSelectedButton() !== ui.Button.OK) return;
+  const hours = Math.max(1, Number(resp.getResponseText()) || 24);
+  const c = getConfig_();
+  c.checkpointOverrideIso = new Date(Date.now() - hours * 3600 * 1000).toISOString();
+  let found = [], err = '';
+  try {
+    found = fetchMentionsAccountWide_(c);
+  } catch (e) {
+    err = e.message;
+  }
+  const lines = [
+    'Window: last ' + hours + ' hours',
+    'MY_ATTACHABLE_SGID: ' + (c.mySgid ? 'set' : 'MISSING') + '   |   Your Basecamp person ID: ' + (c.myPersonId || 'MISSING'),
+    'Scan result: ' + mentionStatsText_(c.mentionStats),
+    err ? 'Exception: ' + err : '',
+    '',
+    'Mentions of you found on to-dos: ' + found.length
+  ];
+  found.slice(0, 12).forEach(function (it) {
+    lines.push('  ' + it.id + '  ' + formatDateTimeAU_(it.mentionAt) + '  ' + (it.mentionUrl ? 'comment' : 'description') + '  ' + String(it.content || '').substring(0, 40));
+  });
+  if (!found.length && c.mentionStats && c.mentionStats.completed && !c.mentionStats.errors) {
+    lines.push('', 'No errors, but nothing matched. If you know a mention happened in this window, the mention was probably not a real @mention chip, or it was on a message/document, not a to-do.');
+  }
+  if (!found.length && c.mentionStats && c.mentionStats.sample) {
+    lines.push('', 'Newest comment with mention-like markup that did NOT match you (send this to your developer):', c.mentionStats.sample);
+  }
+  ui.alert('Mention scan diagnosis', lines.join('\n'), ui.ButtonSet.OK);
 }
 
 function buildMentionItem_(todoDetail, linkUrl, mentionAt) {
@@ -1144,67 +1489,81 @@ function upsertAssignmentRow_(sheet, rowIndex, item, config, freshMentionIds) {
   const originSuffix = item.origin === 'mention' ? ' (Mentioned)' : '';
 
   let existingRow = rowIndex[todoId];
-  const isFreshMention = freshMentionIds && freshMentionIds.has(todoId);
-  let isMove = false;
+  const sawMention = !!(freshMentionIds && freshMentionIds.has(todoId));
+  // A mention only counts as NEW if it is later than the Activity Time the row
+  // already shows. Seeing the same mention twice (re-scan, retry) is harmless.
+  const isFreshMention = sawMention && (!existingRow || isMentionNewerThanRow_(sheet, existingRow, item.mentionAt));
+  if (sawMention && config.mentionOutcome) {
+    if (!existingRow) config.mentionOutcome.created++;
+    else if (isFreshMention) config.mentionOutcome.moved++;
+    else config.mentionOutcome.alreadyCurrent++;
+  }
+  let moveFromRow = null;
   let preservedMyStatus = null;
 
   if (existingRow && isFreshMention) {
-    // A NEW @mention/comment came in on a task already in the sheet — per
-    // your request, this doesn't update quietly in place: the old row is
-    // removed and the task is re-added at the bottom, so recently-tagged
-    // tasks bubble to where you'll notice them. Your manual "My Status"
-    // (Done/Pending/Working) is carried over, not reset.
+    // A NEW @mention/comment came in on a task already in the sheet: the task is
+    // re-added at the bottom so recently-tagged tasks are easy to notice.
+    // "Working" and "Pending" are carried over. A manual "Done" or "Replied" must
+    // NOT stick (you now owe a new reply), so it is cleared and the row goes back
+    // to normal due-date colouring. The auto "DONE By Assigner" label is only kept
+    // if Basecamp still has the task completed.
     preservedMyStatus = sheet.getRange(existingRow, COL.MY_STATUS).getValue();
-    // A re-mention means the assigner wants more work on it, so a manual
-    // "Done" must NOT stick — clear it so the row goes back to normal
-    // due-date colouring (overdue / due today / etc.). "Working" and
-    // "Pending" are still carried over. The auto "DONE By Assigner" label
-    // is only kept if Basecamp still has the task completed.
     const preservedNorm = String(preservedMyStatus || '').trim().toLowerCase();
-    if (preservedNorm === 'done') {
+    if (preservedNorm === 'done' || preservedNorm === 'replied') {
       preservedMyStatus = '';
     } else if (preservedNorm === AUTO_STATUS_LABEL.toLowerCase()) {
       preservedMyStatus = isCompleted ? AUTO_STATUS_LABEL : '';
     }
-    sheet.deleteRow(existingRow);
-    delete rowIndex[todoId];
-    Object.keys(rowIndex).forEach(key => {
-      if (key !== '__isNew' && rowIndex[key] > existingRow) rowIndex[key] = rowIndex[key] - 1;
-    });
+    // The old row is deleted only AFTER the new row was written, so a failed
+    // write can never make a task vanish from the sheet.
+    moveFromRow = existingRow;
     existingRow = null;
-    isMove = true;
   }
 
   rowIndex.__isNew = !existingRow;
 
   if (existingRow) {
     updateExistingRow_(sheet, existingRow, {
-      dueOn, workTitle, isCompleted, projectDisplayName, originSuffix, taskUrl
+      dueOn, workTitle, isCompleted, projectDisplayName, originSuffix,
+      // an older, already-seen mention must not overwrite the newer comment link
+      taskUrl: (sawMention && !isFreshMention) ? '' : taskUrl
     });
-  } else {
-    // Mention-origin items already carry the full to-do detail (fetched
-    // during the scan itself) — reuse it instead of calling the API again.
-    const detail = item._detail || fetchTodoDetail_(bucketId, item.id);
-    const assignedDateStr = detail && detail.created_at ? detail.created_at.substring(0, 10) : '';
-    const description = detail ? stripHtml_(detail.description || '') : '';
-    const websiteLink = resolveWebsiteLink_(description, bucketName, config.extractWebsiteFromProjectName);
-    const addedByName = (detail && detail.creator && detail.creator.name) || '';
+    return;
+  }
 
-    // Activity Time: the moment you were tagged (if this is mention-driven),
-    // otherwise the moment the to-do was originally created/assigned.
-    const activityTimestamp = item.mentionAt || (detail && detail.created_at) || null;
-    const activityTimeStr = activityTimestamp ? formatDateTimeAU_(activityTimestamp) : '';
-    const initialMyStatus = (preservedMyStatus !== null && preservedMyStatus !== undefined)
-      ? preservedMyStatus
-      : (isCompleted ? AUTO_STATUS_LABEL : '');
+  // Mention-origin items already carry the full to-do detail (fetched
+  // during the scan itself) - reuse it instead of calling the API again.
+  const detail = item._detail || fetchTodoDetail_(bucketId, item.id);
+  const assignedDateStr = detail && detail.created_at ? detail.created_at.substring(0, 10) : '';
+  const description = detail ? stripHtml_(detail.description || '') : '';
+  const websiteLink = resolveWebsiteLink_(description, bucketName, config.extractWebsiteFromProjectName);
+  const addedByName = (detail && detail.creator && detail.creator.name) || '';
 
-    const row = sheet.getLastRow() + 1;
-    writeNewRow_(sheet, row, {
-      assignedDateStr, dueOn, projectDisplayName, taskUrl, workTitle,
-      websiteLink, addedByName, todoId, bucketId, isCompleted, originSuffix,
-      activityTimeStr, initialMyStatus, isMove
+  // Activity Time: the moment you were tagged (if this is mention-driven),
+  // otherwise the moment the to-do was originally created/assigned.
+  const activityTimestamp = item.mentionAt || (detail && detail.created_at) || null;
+  const activityTimeStr = activityTimestamp ? formatDateTimeAU_(activityTimestamp) : '';
+  const initialMyStatus = (preservedMyStatus !== null && preservedMyStatus !== undefined)
+    ? preservedMyStatus
+    : (isCompleted ? AUTO_STATUS_LABEL : '');
+
+  const activitySource = item.mentionAt
+    ? (item.mentionUrl ? 'comment mention' : 'description mention')
+    : 'task created';
+  const row = sheet.getLastRow() + 1;
+  writeNewRow_(sheet, row, {
+    assignedDateStr, dueOn, projectDisplayName, taskUrl, workTitle,
+    websiteLink, addedByName, todoId, bucketId, isCompleted, originSuffix,
+    activityTimeStr, activitySource, initialMyStatus, isMove: moveFromRow !== null
+  });
+  rowIndex[todoId] = row;
+
+  if (moveFromRow !== null) {
+    sheet.deleteRow(moveFromRow);
+    Object.keys(rowIndex).forEach(function (key) {
+      if (key !== '__isNew' && rowIndex[key] > moveFromRow) rowIndex[key] = rowIndex[key] - 1;
     });
-    rowIndex[todoId] = row;
   }
 }
 
@@ -1221,6 +1580,9 @@ function uniqueNames_(names) {
 // created_at and description/notes). Cached per-execution to avoid
 // duplicate calls if the same todo appears twice in one sync.
 const _todoDetailCache = {};
+// To-do IDs whose Basecamp status changed from open to completed during THIS run.
+// They are moved to the bottom of the sheet at the end of the sync.
+let _newlyCompleted = [];
 function fetchTodoDetail_(bucketId, todoId) {
   const key = (bucketId || 'flat') + ':' + todoId;
   if (_todoDetailCache[key]) return _todoDetailCache[key];
@@ -1230,7 +1592,9 @@ function fetchTodoDetail_(bucketId, todoId) {
     _todoDetailCache[key] = json;
     return json;
   } catch (e) {
-    logSync_('FETCH_DETAIL', todoId, '', 'WARN', e.message);
+    if (String(e.message).indexOf('error 404') === -1) { // 404 = deleted/unknown to-do: expected, not worth a log line
+      logSync_('FETCH_DETAIL', todoId, '', 'WARN', e.message);
+    }
     return null;
   }
 }
@@ -1265,7 +1629,8 @@ function writeNewRow_(sheet, row, d) {
 
   sheet.getRange(row, COL.ASSIGNED_DATE, 1, COL.ASSIGNEE_NAME).setBackground(visuals.background);
   sheet.getRange(row, COL.ASSIGNED_DATE, 1, COL.ASSIGNEE_NAME).setFontColor(visuals.font);
-  logSync_(d.isMove ? 'RE-MENTION_MOVE' : 'CREATE', d.todoId, d.projectDisplayName, 'OK', '');
+  logSync_(d.isMove ? 'RE-MENTION_MOVE' : 'CREATE', d.todoId, d.projectDisplayName, 'OK',
+    'Activity Time ' + (d.activityTimeStr || '-') + ' from ' + (d.activitySource || '?'));
 }
 
 function updateExistingRow_(sheet, row, d) {
@@ -1276,7 +1641,7 @@ function updateExistingRow_(sheet, row, d) {
   const newDueFormatted = d.dueOn ? formatDateAU_(d.dueOn) : '';
   let changed = false;
 
-  if (newDueFormatted !== currentDue) { sheet.getRange(row, COL.DUE_DATE).setValue(newDueFormatted); changed = true; }
+  if (newDueFormatted !== cellDateToAU_(currentDue)) { sheet.getRange(row, COL.DUE_DATE).setValue(newDueFormatted); changed = true; }
   if (d.workTitle !== currentTitle) { sheet.getRange(row, COL.WORK_TITLE).setValue(d.workTitle); changed = true; }
   if (d.projectDisplayName) { sheet.getRange(row, COL.PROJECT_NAME).setValue(d.projectDisplayName); }
   // Task ID link: refresh it too, in case a later mention gives us a more
@@ -1302,6 +1667,10 @@ function updateExistingRow_(sheet, row, d) {
   const currentStatus = sheet.getRange(row, COL.STATUS).getValue();
   const wasCompleted = String(currentStatus).indexOf('Completed') === 0;
   if (status !== currentStatus) { sheet.getRange(row, COL.STATUS).setValue(status); changed = true; }
+  if (!wasCompleted && d.isCompleted) {
+    // Just completed in Basecamp: remember it, the row is moved to the bottom at the end of the sync.
+    _newlyCompleted.push({ todoId: String(current[COL.BASECAMP_TODO_ID - 1]), fallbackAt: new Date().toISOString() });
+  }
 
   let myStatus = current[COL.MY_STATUS - 1];
   const myStatusNorm = String(myStatus || '').trim().toLowerCase();
@@ -1341,7 +1710,7 @@ function onEdit(e) {
     const row = e.range.getRow();
     const rowValues = sheet.getRange(row, 1, 1, COL.STATUS).getValues()[0];
     const todoId = rowValues[COL.BASECAMP_TODO_ID - 1];
-    if (!todoId) return; // manual/unrelated row — leave it alone
+    if (!isTodoId_(todoId)) return; // manual/unrelated row — leave it alone
 
     const dueDateDisplay = rowValues[COL.DUE_DATE - 1];
     const status = rowValues[COL.STATUS - 1];
@@ -1358,6 +1727,64 @@ function onEdit(e) {
   }
 }
 
+// When Basecamp says a to-do was completed. Falls back to its last update time.
+function completionTimeOf_(todo) {
+  if (!todo) return null;
+  if (todo.completion && todo.completion.created_at) return todo.completion.created_at;
+  return todo.updated_at || null;
+}
+
+// Moves one row to the bottom of the sheet (values, formulas, colours and the
+// dropdown are copied), sets its Activity Time, and returns the row's new number.
+// The copy is written first and the old row removed afterwards, so a failure
+// can never lose the task.
+function moveRowToBottom_(sheet, row, activityIso) {
+  const width = Math.max(sheet.getLastColumn(), COL_COUNT);
+  const last = sheet.getLastRow();
+  let target = row;
+  if (row !== last) {
+    const newRow = last + 1;
+    if (newRow > sheet.getMaxRows()) sheet.insertRowsAfter(sheet.getMaxRows(), newRow - sheet.getMaxRows());
+    sheet.getRange(row, 1, 1, width).copyTo(sheet.getRange(newRow, 1, 1, width));
+    sheet.deleteRow(row);
+    target = newRow - 1; // everything below the deleted row shifted up by one
+  }
+  if (activityIso) sheet.getRange(target, COL.ACTIVITY_TIME).setValue(formatDateTimeAU_(activityIso));
+  sheet.getRange(target, COL.LAST_UPDATED).setValue(new Date());
+  return target;
+}
+
+// Called at the end of a sync: every task that was completed in Basecamp during
+// this run is brought to the bottom with its Activity Time set to the completion
+// time (the most recently completed ends up lowest, where "Jump to Latest
+// Activity" lands). Only the open -> completed change triggers this, so an
+// already-completed row is never moved again.
+function moveNewlyCompletedRowsToBottom_(sheet) {
+  const list = _newlyCompleted;
+  _newlyCompleted = [];
+  if (!list.length) return 0;
+
+  const items = list.map(function (c) {
+    const detail = fetchTodoDetail_(null, c.todoId);
+    return { todoId: c.todoId, at: completionTimeOf_(detail) || c.fallbackAt };
+  });
+  items.sort(function (a, b) { return new Date(a.at).getTime() - new Date(b.at).getTime(); });
+
+  let moved = 0;
+  items.forEach(function (it) {
+    try {
+      const row = buildExistingRowIndex_(sheet)[it.todoId]; // re-read: earlier moves shift row numbers
+      if (!row) return;
+      moveRowToBottom_(sheet, row, it.at);
+      logSync_('COMPLETED_MOVE', it.todoId, '', 'OK', '');
+      moved++;
+    } catch (err) {
+      logSync_('COMPLETED_MOVE', it.todoId, '', 'FAILED', err.message);
+    }
+  });
+  return moved;
+}
+
 // Re-verifies completion/due date/title directly against Basecamp for rows
 // that this sync's direct-assignment + mention-scan didn't already touch —
 // this is what catches "task was marked complete in Basecamp with no new
@@ -1365,7 +1792,7 @@ function onEdit(e) {
 // mention. Oldest-last-checked rows first, so every row gets reconciled
 // over time even on a large sheet; bounded by a time budget so it never
 // blocks the rest of the sync.
-function reconcileStaleRows_(sheet, processedTodoIds, timeBudgetMs) {
+function reconcileStaleRows_(sheet, processedTodoIds, timeBudgetMs, maxRows) {
   const startTime = Date.now();
   const lastRow = sheet.getLastRow();
   if (lastRow < HEADER_ROW + 1) return;
@@ -1376,28 +1803,31 @@ function reconcileStaleRows_(sheet, processedTodoIds, timeBudgetMs) {
   const candidates = [];
   for (let i = 0; i < data.length; i++) {
     const todoId = data[i][COL.BASECAMP_TODO_ID - 1];
-    if (!todoId) continue; // manual/unrelated row
-    if (processedTodoIds.has(String(todoId))) continue; // already fresh this run
+    if (!isTodoId_(todoId)) continue;                    // manual/unrelated/junk row
+    if (processedTodoIds.has(String(todoId).trim())) continue; // already fresh this run
     const statusText = String(data[i][COL.STATUS - 1] || '');
     if (statusText.indexOf('Completed') === 0) continue; // already known complete
+    const lu = data[i][COL.LAST_UPDATED - 1];
     candidates.push({
       rowNum: HEADER_ROW + 1 + i,
-      todoId: String(todoId),
-      lastUpdated: data[i][COL.LAST_UPDATED - 1]
+      todoId: String(todoId).trim(),
+      lastUpdatedMs: (lu instanceof Date && !isNaN(lu.getTime())) ? lu.getTime() : 0
     });
   }
-  candidates.sort((a, b) => new Date(a.lastUpdated || 0) - new Date(b.lastUpdated || 0));
+  candidates.sort((a, b) => a.lastUpdatedMs - b.lastUpdatedMs); // never-checked first
 
   let checked = 0;
   for (const cand of candidates) {
-    if (Date.now() - startTime > timeBudgetMs) {
-      logSync_('RECONCILE', '', '', 'WARN',
-        'Time budget reached after checking ' + checked + ' row(s) — the rest will be checked on a later sync.');
-      return;
+    if (checked >= (maxRows || 25) || Date.now() - startTime > timeBudgetMs) {
+      return; // the rest are checked on later syncs
     }
     const detail = fetchTodoDetail_(null, cand.todoId);
     checked++;
-    if (!detail) continue;
+    if (!detail) {
+      // unknown/deleted to-do: move it to the back of the queue instead of retrying it first every run
+      sheet.getRange(cand.rowNum, COL.LAST_UPDATED).setValue(new Date());
+      continue;
+    }
 
     const currentRow = sheet.getRange(cand.rowNum, 1, 1, COL_COUNT).getValues()[0];
     const currentStatusText = String(currentRow[COL.STATUS - 1] || '');
@@ -1423,45 +1853,63 @@ function refreshColoursOnly() {
   const lastRow = sheet.getLastRow();
   if (lastRow < HEADER_ROW + 1) return;
 
-  const numRows = lastRow - HEADER_ROW;
-  const data = sheet.getRange(HEADER_ROW + 1, 1, numRows, COL.BASECAMP_TODO_ID).getValues();
+  const n = lastRow - HEADER_ROW;
+  const first = HEADER_ROW + 1;
+  const data = sheet.getRange(first, 1, n, COL.STATUS).getValues();
+  const colourRange = sheet.getRange(first, 1, n, COL.ASSIGNEE_NAME);
+  const backgrounds = colourRange.getBackgrounds();
+  const fonts = colourRange.getFontColors();
+  const width = COL.ASSIGNEE_NAME;
 
-  for (let i = 0; i < data.length; i++) {
-    const rowNum = HEADER_ROW + 1 + i;
-    const todoId = data[i][COL.BASECAMP_TODO_ID - 1];
-    if (!todoId) continue; // skip manual/unrelated rows
+  const myStatusOut = [], statusOut = [];
+  let myStatusChanged = false, statusChanged = false;
 
-    const dueDateDisplay = data[i][COL.DUE_DATE - 1];
-    let myStatus = data[i][COL.MY_STATUS - 1];
-    const status = sheet.getRange(rowNum, COL.STATUS).getValue();
+  for (let i = 0; i < n; i++) {
+    const row = data[i];
+    let myStatus = row[COL.MY_STATUS - 1];
+    const status = row[COL.STATUS - 1];
+    myStatusOut.push([myStatus]);
+    statusOut.push([status]);
+    if (!isTodoId_(row[COL.BASECAMP_TODO_ID - 1])) continue; // manual/unrelated row: leave colours and cells alone
+
     const isCompletedApi = String(status).indexOf('Completed') === 0;
-    const dueIso = auDateToIso_(dueDateDisplay);
+    const dueIso = auDateToIso_(row[COL.DUE_DATE - 1]);
 
     const myStatusNorm = String(myStatus || '').trim().toLowerCase();
     if (isCompletedApi && myStatusNorm !== AUTO_STATUS_LABEL.toLowerCase()) {
       myStatus = AUTO_STATUS_LABEL;
-      sheet.getRange(rowNum, COL.MY_STATUS).setValue(myStatus);
+      myStatusOut[i] = [myStatus];
+      myStatusChanged = true;
     } else if (!isCompletedApi && myStatusNorm === AUTO_STATUS_LABEL.toLowerCase()) {
       myStatus = '';
-      sheet.getRange(rowNum, COL.MY_STATUS).setValue(myStatus);
+      myStatusOut[i] = [myStatus];
+      myStatusChanged = true;
     }
 
     const visuals = computeRowVisuals_(myStatus, isCompletedApi, dueIso);
-    sheet.getRange(rowNum, COL.ASSIGNED_DATE, 1, COL.ASSIGNEE_NAME).setBackground(visuals.background);
-    sheet.getRange(rowNum, COL.ASSIGNED_DATE, 1, COL.ASSIGNEE_NAME).setFontColor(visuals.font);
+    backgrounds[i] = new Array(width).fill(visuals.background);
+    fonts[i] = new Array(width).fill(visuals.font);
 
     if (!isCompletedApi) {
       const originSuffix = String(status).indexOf('(Mentioned)') !== -1 ? ' (Mentioned)' : '';
       const newStatus = computeStatusLabel_(false, dueIso) + originSuffix;
-      if (newStatus !== status) sheet.getRange(rowNum, COL.STATUS).setValue(newStatus);
+      if (newStatus !== status) {
+        statusOut[i] = [newStatus];
+        statusChanged = true;
+      }
     }
   }
+
+  colourRange.setBackgrounds(backgrounds);
+  colourRange.setFontColors(fonts);
+  if (myStatusChanged) sheet.getRange(first, COL.MY_STATUS, n, 1).setValues(myStatusOut);
+  if (statusChanged) sheet.getRange(first, COL.STATUS, n, 1).setValues(statusOut);
 }
 
 function auDateToIso_(auDateStr) {
   if (!auDateStr) return '';
   if (auDateStr instanceof Date) {
-    return Utilities.formatDate(auDateStr, TIMEZONE, 'yyyy-MM-dd');
+    return Utilities.formatDate(auDateStr, sheetTz_(), 'yyyy-MM-dd');
   }
   const parts = String(auDateStr).split('/');
   if (parts.length !== 3) return '';
